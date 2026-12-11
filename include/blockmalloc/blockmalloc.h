@@ -1,31 +1,19 @@
-#pragma once
-/*
-blockmalloc: 固定大小内存块分配器（block pool）。C11，无外部依赖。
+/* 信任传播签名 miaobyte 2026/12/11 传播信任级别：高
+ * blockmalloc is a fixed-size memory block allocator written in C11.
+ * It supports concurrent use by threads and by processes sharing the pool.
+ *
+ * The pool metadata (blocks_meta_t) is separate from the contiguous block
+ * storage. Each block consists of a header followed by its payload.
+ * Initialization selects a 2-, 4-, or 8-byte header based on pool capacity.
+ * Freed blocks form a singly linked list. A link value of -1 marks its end.
+ *
+ * Include <blockmalloc/blockmalloc.h> and link with -lblockmalloc, or define
+ * BLOCKMALLOC_IMPLEMENTATION before including this header in exactly one
+ * C source file.
+ */
 
-用途：管理固定 block_size 的块数组，线程/进程安全（原子自旋锁）。
-boxmalloc 依赖本库管理 box_head_t 节点。
-
-布局：meta 区（blocks_meta_t）+ block 区（连续 block 数组，每 block = block_head + data）。
-空闲链表：单向链，free_next_id 哨兵 -1。block head 自动选 2/4/8 字节节省内存。
-*/
-
-/*
-blockmalloc: 固定大小内存块分配器（block pool）。C11，无外部依赖。
-
-用途：管理固定 block_size 的块数组，线程/进程安全（原子自旋锁）。
-boxmalloc 依赖本库管理 box_head_t 节点。
-
-布局：meta 区（blocks_meta_t）+ block 区（连续 block 数组，每 block = block_head + data）。
-空闲链表：单向链，free_next_id 哨兵 -1。block head 自动选 2/4/8 字节节省内存。
-
-用法：
-  - 链接 .so:   #include "blockmalloc/blockmalloc.h" + link -lblockmalloc
-  - 单头文件:   在一个 .c 中 #define BLOCKMALLOC_IMPLEMENTATION，然后 #include "blockmalloc/blockmalloc.h"
-                其余 .c 直接 #include "blockmalloc/blockmalloc.h"
-*/
-
-#ifndef blockmalloc_H
-#define blockmalloc_H
+#ifndef BLOCKMALLOC_H
+#define BLOCKMALLOC_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -36,34 +24,22 @@ typedef struct {
     uint8_t  sizeof_block_head:4;
     uint64_t malloc_blocks:60;
     uint64_t used_blocks;
-    int64_t  free_next_id;   // 首个空闲块 ID，-1=无空闲
-    int64_t  lock;            // 原子自旋锁
+    int64_t  free_next_id;
+    int64_t  lock;
 } blocks_meta_t;
 
 int     blocks_init(blocks_meta_t *meta, uint64_t total_size, uint64_t block_size);
 int64_t blocks_alloc(blocks_meta_t *meta, void *block_start);
 void    blocks_free(blocks_meta_t *meta, void *block_start, uint64_t block_id);
 
-// 辅助偏移计算（实现 TU 内联；无外部消费者，不导出符号）
-#ifdef BLOCKMALLOC_IMPLEMENTATION
-#define BLOCKS_INLINE static inline
-#else
-#define BLOCKS_INLINE
-#endif
-BLOCKS_INLINE int64_t block_offset(const blocks_meta_t *meta, uint64_t block_id);
-BLOCKS_INLINE int64_t blockdata_offset(const blocks_meta_t *meta, uint64_t block_id);
 int64_t blockid_byblockoffset(const blocks_meta_t *meta, uint64_t block_offset);
 int64_t blockid_bydataoffset(const blocks_meta_t *meta, uint64_t data_offset);
 
-#endif
-
 #ifdef BLOCKMALLOC_IMPLEMENTATION
 
-// ============================================================
-// implementation (from src/blockmalloc.c + src/logutil.h)
-// ============================================================
+#include <stdio.h>
+#include <stdlib.h>
 
-// --- logutil ---
 #ifdef ENABLE_LOG
     #ifdef PLATFORM_LOG
         #define LOG(fmt, ...) PLATFORM_LOG("[blockmalloc] " fmt, ##__VA_ARGS__)
@@ -74,13 +50,11 @@ int64_t blockid_bydataoffset(const blocks_meta_t *meta, uint64_t data_offset);
     #define LOG(fmt, ...) ((void)0)
 #endif
 
-// --- spinlock ---
 #if defined(_MSC_VER)
 #include <windows.h>
 #include <intrin.h>
 #endif
 
-/* architecture-specific CPU-relax / pause */
 #if defined(__x86_64__) || defined(__i386__)
 static inline void cpu_relax(void) { __asm__ __volatile__("pause" ::: "memory"); }
 #elif defined(__aarch64__) || defined(__arm__)
@@ -91,16 +65,15 @@ static inline void cpu_relax(void) { YieldProcessor(); }
 static inline void cpu_relax(void) { (void)0; }
 #endif
 
-/* atomic exchange / store helpers (platform specific) */
 #ifdef _MSC_VER
 static inline int64_t spin_atomic_exchange(int64_t *ptr, int64_t val)
 {
-    /* InterlockedExchange64 works with LONG64; cast to/from int64_t */
+
     return (int64_t)InterlockedExchange64((volatile LONG64 *)ptr, (LONG64)val);
 }
 static inline void spin_atomic_store(int64_t *ptr, int64_t val)
 {
-    /* Use InterlockedExchange64 as a store (returns previous, ignore it) */
+
     InterlockedExchange64((volatile LONG64 *)ptr, (LONG64)val);
 }
 #else
@@ -168,6 +141,18 @@ block64_t;
 #pragma pack(pop)
 #endif
 
+static _Noreturn void blockmalloc_abort_invalid_header_width(
+    const char *operation, unsigned int actual_width)
+{
+    fprintf(stderr,
+            "blockmalloc: cannot %s block header: metadata specifies %u bytes; "
+            "blocks_init only establishes widths of 2, 4, or 8 bytes. "
+            "The allocator cannot determine the block header layout.\n",
+            operation, actual_width);
+    fflush(stderr);
+    abort();
+}
+
 static inline void setblock_t(const blocks_meta_t *meta, void *block_ptr, uint8_t used, int64_t free_next_id)
 {
     switch (meta->sizeof_block_head)
@@ -197,9 +182,7 @@ static inline void setblock_t(const blocks_meta_t *meta, void *block_ptr, uint8_
         break;
     }
     default:
-        LOG("[ERROR] Invalid sizeof_block_head: %d, returning default block", meta->sizeof_block_head);
-        // result 已初始化为 0，无需额外操作
-        break;
+        blockmalloc_abort_invalid_header_width("write", meta->sizeof_block_head);
     }
 }
 
@@ -235,20 +218,20 @@ static inline block64_t getblock_t(const blocks_meta_t *meta, void *block_ptr)
         };
     }
     default:
-        // 处理无效 sizeof_block_head（例如，数据损坏）
-        LOG("[ERROR] Invalid sizeof_block_head: %d, returning default block", meta->sizeof_block_head);
-        // result 已初始化为 0，无需额外操作
-        return (block64_t){0};
+        blockmalloc_abort_invalid_header_width("read", meta->sizeof_block_head);
     }
 }
 
-#define BLOCK_SIZE(meta) (meta->sizeof_block_head + meta->block_size)
+static inline uint64_t blockmalloc_block_stride(const blocks_meta_t *metadata)
+{
+    return metadata->sizeof_block_head + metadata->block_size;
+}
 
 int blocks_init(blocks_meta_t *meta, const uint64_t total_size, const uint64_t block_size)
 {
-    if (meta == NULL)
+    if (meta == NULL || block_size > UINT64_MAX - 8)
     {
-        LOG("[ERROR] meta is NULL");
+        LOG("[ERROR] invalid pool initialization");
         return -1;
     }
     *meta = (blocks_meta_t){
@@ -256,49 +239,37 @@ int blocks_init(blocks_meta_t *meta, const uint64_t total_size, const uint64_t b
         .block_size = block_size,
         .malloc_blocks = 0,
         .used_blocks = 0,
-        .free_next_id = -1, // 初始化为 -1，表示没有空闲块，需要新增分配
-        .lock = 0,          // 初始化锁为未锁定状态
+        .free_next_id = -1,
+        .lock = 0,
     };
-    uint64_t min_header_size = 2; // 假设最小 2 字节 (int16_t)
+    uint64_t min_header_size = 2;
     uint64_t max_blocks = meta->total_size / (min_header_size + meta->block_size);
     if (max_blocks <= (32767ULL / 4ULL))
-        meta->sizeof_block_head = 2; // int16_t
+        meta->sizeof_block_head = 2;
     else if (max_blocks <= (2147483647ULL / 4ULL))
-        meta->sizeof_block_head = 4; // int32_t
+        meta->sizeof_block_head = 4;
     else
-        meta->sizeof_block_head = 8; // int64_t
+        meta->sizeof_block_head = 8;
     return 0;
 }
 
-BLOCKS_INLINE int64_t block_offset(const blocks_meta_t *meta, const uint64_t block_id)
+static inline uint64_t blockmalloc_block_header_offset(
+    const blocks_meta_t *metadata, uint64_t block_identifier)
 {
-    int64_t offset = block_id * BLOCK_SIZE(meta);
-    return offset;
-}
-BLOCKS_INLINE int64_t blockdata_offset(const blocks_meta_t *meta, const uint64_t block_id)
-{
-    int64_t offset = block_offset(meta, block_id);
-    return offset + meta->sizeof_block_head;
+    return block_identifier * blockmalloc_block_stride(metadata);
 }
 
-int64_t blockid_byblockoffset(const blocks_meta_t *meta, const uint64_t block_offset)
+int64_t blockid_byblockoffset(const blocks_meta_t *metadata, uint64_t header_offset)
 {
-    uint64_t block_size = BLOCK_SIZE(meta);
-    if (block_offset % block_size != 0)
-    {
-        // 计算建议的正确偏移量（向下取整到最近的块边界）
-        uint64_t suggested_offset = block_offset - (block_offset % block_size);
-        LOG("[ERROR] block_offset %zu is not aligned with BLOCK_SIZE %zu, suggested offset: %zu",
-            block_offset, block_size, suggested_offset);
+    const uint64_t stride = blockmalloc_block_stride(metadata);
+    return header_offset % stride == 0 ? (int64_t)(header_offset / stride) : -1;
+}
+
+int64_t blockid_bydataoffset(const blocks_meta_t *metadata, uint64_t data_offset)
+{
+    if (data_offset < metadata->sizeof_block_head)
         return -1;
-    }
-    uint64_t block_id = block_offset / block_size;
-    return block_id;
-}
-
-int64_t blockid_bydataoffset(const blocks_meta_t *meta, const uint64_t data_offset)
-{
-    return blockid_byblockoffset(meta, data_offset - meta->sizeof_block_head);
+    return blockid_byblockoffset(metadata, data_offset - metadata->sizeof_block_head);
 }
 
 int64_t blocks_alloc(blocks_meta_t *meta, void *block_start)
@@ -309,43 +280,27 @@ int64_t blocks_alloc(blocks_meta_t *meta, void *block_start)
         return -1;
     }
     spin_lock(&meta->lock);
+    uint64_t block_identifier;
     if (meta->free_next_id == -1)
     {
-        uint64_t totalused_size = block_offset(meta, meta->malloc_blocks);
-        if (totalused_size + BLOCK_SIZE(meta) > meta->total_size)
+        if (meta->malloc_blocks >= meta->total_size / blockmalloc_block_stride(meta))
         {
-            LOG("[ERROR] out of memory,%zu(used_size)= %zu(malloc_blocks)*(sizeof(block_head)=%d)+%zu(block_size)),when total_size %zu",
-                totalused_size, (uint64_t)(meta->malloc_blocks), (uint8_t)(meta->sizeof_block_head), meta->block_size, meta->total_size);
             spin_unlock(&meta->lock);
             return -1;
         }
-        else
-        {
-            meta->malloc_blocks++;
-            meta->used_blocks++;
-
-            uint64_t block_id = meta->malloc_blocks - 1;
-            int64_t b_offset = block_offset(meta, block_id);
-            setblock_t(meta, (uint8_t *)block_start + b_offset, 1, -1);
-            LOG("[INFO] append block %zu,blocks usage: %zu/%zu", block_id, (uint64_t)(meta->used_blocks), (uint64_t)(meta->malloc_blocks));
-            spin_unlock(&meta->lock);
-            return block_id;
-        }
+        block_identifier = meta->malloc_blocks++;
     }
     else
     {
-        uint64_t free_id = meta->free_next_id;
-        int64_t b_offset = block_offset(meta, free_id);
-        block64_t free_block = getblock_t(meta, (uint8_t *)block_start + b_offset);
+        block_identifier = meta->free_next_id;
+        block64_t free_block = getblock_t(
+            meta, (uint8_t *)block_start + blockmalloc_block_header_offset(meta, block_identifier));
         meta->free_next_id = free_block.has_next_free ? (int64_t)free_block.next_free_id : -1;
-        meta->used_blocks++;
-        setblock_t(meta, (uint8_t *)block_start + b_offset, 1, -1);
-
-        LOG("[INFO] reusing block %zu, blocks usage: %zu/%zu",
-            free_id, (uint64_t)(meta->used_blocks), (uint64_t)(meta->malloc_blocks));
-        spin_unlock(&meta->lock);
-        return free_id;
     }
+    setblock_t(meta, (uint8_t *)block_start + blockmalloc_block_header_offset(meta, block_identifier), 1, -1);
+    meta->used_blocks++;
+    spin_unlock(&meta->lock);
+    return block_identifier;
 }
 
 void blocks_free(blocks_meta_t *meta, void *block_start, const uint64_t block_id)
@@ -362,25 +317,16 @@ void blocks_free(blocks_meta_t *meta, void *block_start, const uint64_t block_id
         spin_unlock(&(meta->lock));
         return;
     }
-    int64_t b_offset = block_offset(meta, block_id);
-    block64_t free_block = getblock_t(meta, (uint8_t *)block_start + b_offset);
-
-    switch (free_block.used)
+    uint8_t *block_header = (uint8_t *)block_start +
+                            blockmalloc_block_header_offset(meta, block_id);
+    if (getblock_t(meta, block_header).used)
     {
-    case 0:
-        LOG("[WARN] block id %zu already free", block_id);
-        break;
-    case 1:
-        setblock_t(meta, (uint8_t *)block_start + b_offset, 0, meta->free_next_id);
+        setblock_t(meta, block_header, 0, meta->free_next_id);
         meta->free_next_id = block_id;
         meta->used_blocks--;
-        break;
-    default:
-        LOG("[WARN] block id %zu status invalid %d,who make this?", block_id, free_block.used);
-        break;
     }
-    LOG("[INFO] block id %zu freed", block_id);
-    spin_unlock(&(meta->lock));
+    spin_unlock(&meta->lock);
 }
 
+#endif
 #endif
