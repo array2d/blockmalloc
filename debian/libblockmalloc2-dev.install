@@ -1,0 +1,3 @@
+usr/include/blockmalloc/*
+usr/lib/*/libblockmalloc.so
+usr/lib/*/cmake/blockmalloc-*/*

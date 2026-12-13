@@ -12,14 +12,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: 构建
-        run: make build
+        run: make test
       - name: 打包 ABI 产物
         run: |
           set -euo pipefail
           v="${GITHUB_REF_NAME}"
+          test "$v" = "v$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' build/CMakeCache.txt)"
           d="blockmalloc-abi-$v-linux-x86_64"
-          # 本库是 header-only（#define BLOCKMALLOC_IMPLEMENTATION 单头文件）：
-          # 只发头，不发 .so —— 消费者把实现体编进自己的 TU。
           mkdir -p "$d/include"
           cp -R include/. "$d/include/"
           printf '{"abi":"%s"}\n' "$v" > "$d/abi-manifest.json"

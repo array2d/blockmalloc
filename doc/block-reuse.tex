@@ -1,0 +1,31 @@
+\begin{tikzpicture}[x=1pt,y=1pt,every node/.style={font=\sffamily,inner sep=0pt,text=ink}]
+\definecolor{ink}{HTML}{17324A}
+\definecolor{slate}{HTML}{49647A}
+\definecolor{teal}{HTML}{007668}
+\definecolor{copper}{HTML}{A8431A}
+\definecolor{mist}{HTML}{5F7587}
+\fill[white] (0,0) rectangle (560,242);
+\foreach \position/\title in {20/Operation,150/Block index,354/Free list,472/Live blocks}{
+  \node[anchor=west,font=\sffamily\bfseries] at (\position,221) {\title};
+}
+\draw[slate!50] (20,207) -- (540,207);
+\foreach \height/\operation/\one/\three/\four/\chain/\count in {
+  190/Allocate 0 to 3/teal/teal/mist/Empty/4,
+  162/Free 1/copper/teal/mist/1/3,
+  134/Free 3/copper/copper/mist/$3\rightarrow 1$/2,
+  106/Allocate 3/copper/teal/mist/1/3,
+  78/Allocate 1/teal/teal/mist/Empty/4,
+  50/Allocate 4/teal/teal/teal/Empty/5}{
+  \node[anchor=west] at (20,\height) {\operation};
+  \node[anchor=west] at (354,\height) {\chain};
+  \node at (497,\height) {\count};
+  \foreach \identifier/\state in {0/teal,1/\one,2/teal,3/\three,4/\four}{
+    \fill[\state] (150+34*\identifier,\height-10) rectangle +(30,20);
+    \node[text=white] at (165+34*\identifier,\height) {\identifier};
+  }
+}
+\foreach \position/\colorname/\state in {150/teal/Live,210/copper/Free,270/mist/Untouched}{
+  \fill[\colorname] (\position,13) rectangle +(9,9);
+  \node[anchor=west,text=slate] at (\position+14,17.5) {\state};
+}
+\end{tikzpicture}

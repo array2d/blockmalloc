@@ -17,21 +17,26 @@
 static blocks_meta_t *meta;
 static uint8_t *pool;
 
-void* thread_func(void *arg) {
-    int64_t *ids = malloc(BLOCKS_PER_THREAD * sizeof(int64_t));
-
-    for (int i = 0; i < BLOCKS_PER_THREAD; i++) {
-        ids[i] = blocks_alloc(meta, pool);
-        if (ids[i] < 0) {
-            printf("[ERROR] alloc failed at i=%d\n", i);
-            free(ids);
-            return (void*)1;
+static void *exercise_shared_pool(void *argument)
+{
+    const uint8_t owner = *(uint8_t *)argument;
+    int64_t indices[BLOCKS_PER_THREAD];
+    for (int round = 0; round < 32; ++round) {
+        for (int position = 0; position < BLOCKS_PER_THREAD; ++position) {
+            int64_t index = blocks_alloc(meta, pool);
+            if (index < 0)
+                _exit(1);
+            indices[position] = index;
+            memset(pool + block_payload_offset(meta, index), owner, BLOCK_SIZE);
+        }
+        for (int position = 0; position < BLOCKS_PER_THREAD; ++position) {
+            uint8_t *payload = pool + block_payload_offset(meta, indices[position]);
+            for (int byte = 0; byte < BLOCK_SIZE; ++byte)
+                if (payload[byte] != owner)
+                    _exit(1);
+            blocks_free(meta, pool, indices[position]);
         }
     }
-    for (int i = 0; i < BLOCKS_PER_THREAD; i++) {
-        blocks_free(meta, pool, ids[i]);
-    }
-    free(ids);
     return NULL;
 }
 
@@ -52,15 +57,15 @@ int main() {
         pid_t pid = fork();
         if (pid == 0) {
             pthread_t threads[NUM_THREADS];
-
-            for (int t = 0; t < NUM_THREADS; t++) {
-                pthread_create(&threads[t], NULL, thread_func, NULL);
+            uint8_t owners[NUM_THREADS];
+            for (int worker = 0; worker < NUM_THREADS; ++worker) {
+                owners[worker] = p * NUM_THREADS + worker + 1;
+                if (pthread_create(&threads[worker], NULL, exercise_shared_pool, &owners[worker]))
+                    _exit(1);
             }
-            for (int t = 0; t < NUM_THREADS; t++) {
-                void *ret;
-                pthread_join(threads[t], &ret);
-                if (ret != NULL) _exit(1);
-            }
+            for (int worker = 0; worker < NUM_THREADS; ++worker)
+                if (pthread_join(threads[worker], NULL))
+                    _exit(1);
             _exit(0);
         } else if (pid < 0) {
             perror("fork");
@@ -71,8 +76,7 @@ int main() {
     int ok = 1;
     for (int i = 0; i < NUM_PROCESSES; i++) {
         int status;
-        wait(&status);
-        if (WEXITSTATUS(status) != 0) ok = 0;
+        if (wait(&status) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) ok = 0;
     }
 
     printf("multiprocess+multithread: used=%zu malloc=%zu\n",
