@@ -1,0 +1,35 @@
+\begin{tikzpicture}[x=1pt,y=1pt,every node/.style={font=\sffamily,inner sep=0pt,text=ink}]
+\definecolor{ink}{HTML}{17324A}
+\definecolor{slate}{HTML}{49647A}
+\definecolor{teal}{HTML}{007668}
+\definecolor{copper}{HTML}{A8431A}
+\fill[white] (0,0) rectangle (560,249);
+\node[anchor=west,font=\sffamily\bfseries] at (20,228) {Capacity (blocks)};
+\node[anchor=east,text=slate] at (540,228) {64 bytes per payload};
+\foreach \height/\capacity in {51/7900,96/8000,141/8100,186/8200}{
+  \draw[slate!20] (55,\height) -- (515,\height);
+  \node[anchor=east,text=slate] at (45,\height) {\capacity};
+}
+\draw[slate] (55,202) -- (55,51) -- (515,51);
+\foreach \position/\size in {55/528000,170/534600,275.8/540672,400/547800,515/554400}{
+  \draw[slate] (\position,51) -- (\position,47);
+  \node[text=slate] at (\position,35) {\size};
+}
+\node at (285,14) {Pool size (bytes)};
+\begin{scope}[shift={(55,51)},x=17.42424pt,y=0.45pt]
+  \begin{scope}[shift={(-528,-7900)}]
+    \draw[teal,very thick] plot[mark=*,mark size=2.3pt] coordinates {
+      (528,8000) (531.3,8050) (534.6,8100) (537.9,8150) (540.671,8191)
+    };
+    \draw[copper,very thick] plot[mark=*,mark size=2.3pt] coordinates {
+      (540.672,7951) (544.5,8007) (547.8,8055) (551.1,8104) (554.4,8152)
+    };
+  \end{scope}
+\end{scope}
+\draw[ink,thick,dashed,->] (275.8,175) -- (275.8,81);
+\node[anchor=west,text=teal,font=\sffamily\bfseries] at (286,182) {8191};
+\node[anchor=east,text=copper,font=\sffamily\bfseries] at (266,74) {7951};
+\node[anchor=west,font=\sffamily\bfseries] at (286,132) {240 fewer blocks};
+\node[text=teal] at (115,161) {2-byte header};
+\node[text=copper] at (466,101) {4-byte header};
+\end{tikzpicture}

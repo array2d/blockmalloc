@@ -52,8 +52,7 @@ int main() {
     int ok = 1;
     for (int i = 0; i < NUM_PROCESSES; i++) {
         int status;
-        wait(&status);
-        if (WEXITSTATUS(status) != 0) ok = 0;
+        if (wait(&status) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) ok = 0;
     }
 
     printf("multiprocess: used=%zu malloc=%zu\n",

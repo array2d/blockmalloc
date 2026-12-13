@@ -1,0 +1,41 @@
+\begin{tikzpicture}[x=1pt,y=1pt,every node/.style={font=\sffamily,inner sep=0pt,text=ink}]
+\definecolor{ink}{HTML}{17324A}
+\definecolor{slate}{HTML}{49647A}
+\definecolor{teal}{HTML}{007668}
+\definecolor{copper}{HTML}{A8431A}
+\fill[white] (0,0) rectangle (560,204);
+\node[anchor=west,font=\sffamily\bfseries] at (20,184) {One pool, two arrays};
+\node[anchor=east,text=slate] at (540,184) {4096 bytes};
+\fill[copper] (20,128) rectangle (182,156);
+\fill[slate!18] (182,128) rectangle (202,156);
+\fill[teal] (202,128) rectangle (540,156);
+\node[text=white] at (101,142) {62 headers};
+\node[text=white] at (371,142) {62 payloads};
+\draw[slate] (192,156) -- (192,169) -- (208,169);
+\node[anchor=west,text=slate] at (214,169) {4 unused bytes};
+\foreach \position/\offset in {20/0,182/124,202/128,540/4096}{
+  \draw[ink] (\position,128) -- (\position,123);
+  \node at (\position,114) {\offset};
+}
+\foreach \left/\identifier in {20/0,52/1,110/17,168/61}{
+  \fill[copper!15] (\left,48) rectangle +(30,25);
+  \node at (\left+15,60.5) {\identifier};
+}
+\foreach \left/\identifier in {238/0,303/1,390/17,477/61}{
+  \fill[teal!12] (\left,48) rectangle +(63,25);
+  \node at (\left+31.5,60.5) {\identifier};
+}
+\foreach \position in {96,154,377,464}{
+  \node at (\position,60.5) {$\cdots$};
+}
+\fill[copper] (110,48) rectangle (140,73);
+\fill[teal] (390,48) rectangle (453,73);
+\node[text=white,font=\sffamily\bfseries] at (125,60.5) {17};
+\node[text=white,font=\sffamily\bfseries] at (421.5,60.5) {17};
+\draw[copper] (125,48) -- (125,36);
+\draw[teal] (421.5,48) -- (421.5,36);
+\node[text=copper,font=\sffamily\bfseries] at (125,23) {Header at byte 34};
+\node[text=teal,font=\sffamily\bfseries] at (421.5,23) {Payload at byte 1216};
+\node[anchor=west,text=copper] at (20,88) {2 bytes each};
+\node[anchor=west,text=teal] at (238,88) {64 bytes each};
+\end{tikzpicture}

@@ -1,0 +1,27 @@
+\begin{tikzpicture}[x=1pt,y=1pt,every node/.style={font=\sffamily,inner sep=0pt,text=ink}]
+\definecolor{ink}{HTML}{17324A}
+\definecolor{slate}{HTML}{49647A}
+\definecolor{teal}{HTML}{007668}
+\fill[white] (0,0) rectangle (560,242);
+\node[anchor=west,font=\sffamily\bfseries] at (20,221) {Million pairs per second};
+\fill[slate] (355,217) rectangle +(10,9);
+\node[anchor=west] at (371,221) {Interleaved};
+\fill[teal] (475,217) rectangle +(10,9);
+\node[anchor=west] at (491,221) {Split};
+\foreach \tick in {0,10,20,30,40,50,60,70}{
+  \draw[slate!20] (150+5*\tick,33) -- +(0,168);
+  \node[text=slate] at (150+5*\tick,18) {\tick};
+}
+\foreach \height/\label/\oldrate/\newrate in {
+  181/Ordered/53.49/66.67,
+  139/Shuffled/10.01/47.51,
+  97/Shuffled with writes/10.61/39.34,
+  51/Four threads/4.34/4.14}{
+  \node[anchor=west] at (20,\height) {\label};
+  \fill[slate] (150,\height+1) rectangle +(5*\oldrate,12);
+  \fill[teal] (150,\height-13) rectangle +(5*\newrate,12);
+  \node[anchor=west,text=slate] at (155+5*\oldrate,\height+7) {\oldrate};
+  \node[anchor=west,text=teal,font=\sffamily\bfseries] at (155+5*\newrate,\height-7) {\newrate};
+}
+\draw[slate!60,dashed] (20,74) -- (535,74);
+\end{tikzpicture}

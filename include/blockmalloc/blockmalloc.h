@@ -3,7 +3,7 @@
  * It supports concurrent use by threads and by processes sharing the pool.
  *
  * The pool metadata (blocks_meta_t) is separate from the contiguous block
- * storage. Each block consists of a header followed by its payload.
+ * storage.
  * Initialization selects a 2-, 4-, or 8-byte header based on pool capacity.
  * Freed blocks form a singly linked list. A link value of -1 marks its end.
  *
@@ -21,8 +21,9 @@
 typedef struct {
     uint64_t total_size;
     uint64_t block_size;
-    uint8_t  sizeof_block_head:4;
-    uint64_t malloc_blocks:60;
+    uint64_t capacity;
+    uint8_t  sizeof_block_head;
+    uint64_t malloc_blocks;
     uint64_t used_blocks;
     int64_t  free_next_id;
     int64_t  lock;
@@ -35,19 +36,21 @@ void    blocks_free(blocks_meta_t *meta, void *block_start, uint64_t block_id);
 int64_t blockid_byblockoffset(const blocks_meta_t *meta, uint64_t block_offset);
 int64_t blockid_bydataoffset(const blocks_meta_t *meta, uint64_t data_offset);
 
+static inline uint64_t block_payload_offset(const blocks_meta_t *metadata, uint64_t block_identifier)
+{
+    return metadata->total_size - (metadata->capacity - block_identifier) * metadata->block_size;
+}
+
 #ifdef BLOCKMALLOC_IMPLEMENTATION
 
 #include <stdio.h>
 #include <stdlib.h>
 
-#ifdef ENABLE_LOG
-    #ifdef PLATFORM_LOG
-        #define LOG(fmt, ...) PLATFORM_LOG("[blockmalloc] " fmt, ##__VA_ARGS__)
-    #else
-        #define LOG(fmt, ...) ((void)0)
-    #endif
+#if defined(ENABLE_LOG) && defined(PLATFORM_LOG)
+    #include <inttypes.h>
+    #define BLOCKMALLOC_LOG(...) PLATFORM_LOG("[blockmalloc] " __VA_ARGS__)
 #else
-    #define LOG(fmt, ...) ((void)0)
+    #define BLOCKMALLOC_LOG(...) ((void)0)
 #endif
 
 #if defined(_MSC_VER)
@@ -168,7 +171,7 @@ static inline void setblock_t(const blocks_meta_t *meta, void *block_ptr, uint8_
     case 4:
     {
         block32_t *block = (block32_t *)block_ptr;
-       block->used = used;
+        block->used = used;
         block->has_next_free = (free_next_id != -1) ? 1 : 0;
         block->next_free_id = (free_next_id != -1) ? (uint32_t)free_next_id : 0;
         break;
@@ -176,7 +179,7 @@ static inline void setblock_t(const blocks_meta_t *meta, void *block_ptr, uint8_
     case 8:
     {
         block64_t *block = (block64_t *)block_ptr;
-       block->used = used;
+        block->used = used;
         block->has_next_free = (free_next_id != -1) ? 1 : 0;
         block->next_free_id = (free_next_id != -1) ? (uint64_t)free_next_id : 0;
         break;
@@ -222,68 +225,60 @@ static inline block64_t getblock_t(const blocks_meta_t *meta, void *block_ptr)
     }
 }
 
-static inline uint64_t blockmalloc_block_stride(const blocks_meta_t *metadata)
+int blocks_init(blocks_meta_t *metadata, uint64_t total_size, uint64_t block_size)
 {
-    return metadata->sizeof_block_head + metadata->block_size;
-}
-
-int blocks_init(blocks_meta_t *meta, const uint64_t total_size, const uint64_t block_size)
-{
-    if (meta == NULL || block_size > UINT64_MAX - 8)
-    {
-        LOG("[ERROR] invalid pool initialization");
+    if (metadata == NULL || block_size == 0 || block_size > UINT64_MAX - 8 || total_size > SIZE_MAX)
         return -1;
-    }
-    *meta = (blocks_meta_t){
+
+    const uint64_t provisional_capacity = total_size / (block_size + 2);
+    const uint8_t header_width = provisional_capacity < (UINT64_C(1) << 13) ? 2 :
+                                 provisional_capacity < (UINT64_C(1) << 29) ? 4 : 8;
+    *metadata = (blocks_meta_t){
         .total_size = total_size,
         .block_size = block_size,
-        .malloc_blocks = 0,
-        .used_blocks = 0,
+        .capacity = total_size / (block_size + header_width),
+        .sizeof_block_head = header_width,
         .free_next_id = -1,
-        .lock = 0,
     };
-    uint64_t min_header_size = 2;
-    uint64_t max_blocks = meta->total_size / (min_header_size + meta->block_size);
-    if (max_blocks <= (32767ULL / 4ULL))
-        meta->sizeof_block_head = 2;
-    else if (max_blocks <= (2147483647ULL / 4ULL))
-        meta->sizeof_block_head = 4;
-    else
-        meta->sizeof_block_head = 8;
     return 0;
 }
 
-static inline uint64_t blockmalloc_block_header_offset(
-    const blocks_meta_t *metadata, uint64_t block_identifier)
+static inline uint8_t *block_header(const blocks_meta_t *metadata, void *pool, uint64_t block_identifier)
 {
-    return block_identifier * blockmalloc_block_stride(metadata);
+    return (uint8_t *)pool + block_identifier * metadata->sizeof_block_head;
+}
+
+static inline int64_t block_index_at_offset(uint64_t offset, uint64_t width, uint64_t capacity)
+{
+    const uint64_t index = offset / width;
+    return index < capacity && offset % width == 0 ? (int64_t)index : -1;
 }
 
 int64_t blockid_byblockoffset(const blocks_meta_t *metadata, uint64_t header_offset)
 {
-    const uint64_t stride = blockmalloc_block_stride(metadata);
-    return header_offset % stride == 0 ? (int64_t)(header_offset / stride) : -1;
+    return block_index_at_offset(header_offset, metadata->sizeof_block_head, metadata->capacity);
 }
 
 int64_t blockid_bydataoffset(const blocks_meta_t *metadata, uint64_t data_offset)
 {
-    if (data_offset < metadata->sizeof_block_head)
+    const uint64_t first_payload = block_payload_offset(metadata, 0);
+    if (data_offset < first_payload)
         return -1;
-    return blockid_byblockoffset(metadata, data_offset - metadata->sizeof_block_head);
+    return block_index_at_offset(data_offset - first_payload, metadata->block_size, metadata->capacity);
 }
 
 int64_t blocks_alloc(blocks_meta_t *meta, void *block_start)
 {
     if (meta == NULL || block_start == NULL)
     {
-        LOG("[ERROR] meta or block_start is NULL");
+        BLOCKMALLOC_LOG("[ERROR] meta or block_start is NULL");
         return -1;
     }
     spin_lock(&meta->lock);
     uint64_t block_identifier;
     if (meta->free_next_id == -1)
     {
-        if (meta->malloc_blocks >= meta->total_size / blockmalloc_block_stride(meta))
+        if (meta->malloc_blocks == meta->capacity)
         {
             spin_unlock(&meta->lock);
             return -1;
@@ -293,11 +288,10 @@ int64_t blocks_alloc(blocks_meta_t *meta, void *block_start)
     else
     {
         block_identifier = meta->free_next_id;
-        block64_t free_block = getblock_t(
-            meta, (uint8_t *)block_start + blockmalloc_block_header_offset(meta, block_identifier));
+        block64_t free_block = getblock_t(meta, block_header(meta, block_start, block_identifier));
         meta->free_next_id = free_block.has_next_free ? (int64_t)free_block.next_free_id : -1;
     }
-    setblock_t(meta, (uint8_t *)block_start + blockmalloc_block_header_offset(meta, block_identifier), 1, -1);
+    setblock_t(meta, block_header(meta, block_start, block_identifier), 1, -1);
     meta->used_blocks++;
     spin_unlock(&meta->lock);
     return block_identifier;
@@ -307,21 +301,20 @@ void blocks_free(blocks_meta_t *meta, void *block_start, const uint64_t block_id
 {
     if (meta == NULL || block_start == NULL)
     {
-        LOG("[ERROR] meta or block_start must not NULL");
+        BLOCKMALLOC_LOG("[ERROR] meta or block_start must not NULL");
         return;
     }
     spin_lock(&meta->lock);
     if (block_id >= meta->malloc_blocks)
     {
-        LOG("[ERROR] block id %zu out of range", block_id);
-        spin_unlock(&(meta->lock));
+        BLOCKMALLOC_LOG("[ERROR] block id %" PRIu64 " out of range", block_id);
+        spin_unlock(&meta->lock);
         return;
     }
-    uint8_t *block_header = (uint8_t *)block_start +
-                            blockmalloc_block_header_offset(meta, block_id);
-    if (getblock_t(meta, block_header).used)
+    uint8_t *header = block_header(meta, block_start, block_id);
+    if (getblock_t(meta, header).used)
     {
-        setblock_t(meta, block_header, 0, meta->free_next_id);
+        setblock_t(meta, header, 0, meta->free_next_id);
         meta->free_next_id = block_id;
         meta->used_blocks--;
     }
