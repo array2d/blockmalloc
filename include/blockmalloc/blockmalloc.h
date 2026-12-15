@@ -43,6 +43,8 @@ static inline uint64_t block_payload_offset(const blocks_meta_t *metadata, uint6
 
 #ifdef BLOCKMALLOC_IMPLEMENTATION
 
+#include "lock.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -52,56 +54,6 @@ static inline uint64_t block_payload_offset(const blocks_meta_t *metadata, uint6
 #else
     #define BLOCKMALLOC_LOG(...) ((void)0)
 #endif
-
-#if defined(_MSC_VER)
-#include <windows.h>
-#include <intrin.h>
-#endif
-
-#if defined(__x86_64__) || defined(__i386__)
-static inline void cpu_relax(void) { __asm__ __volatile__("pause" ::: "memory"); }
-#elif defined(__aarch64__) || defined(__arm__)
-static inline void cpu_relax(void) { __asm__ __volatile__("yield" ::: "memory"); }
-#elif defined(_MSC_VER)
-static inline void cpu_relax(void) { YieldProcessor(); }
-#else
-static inline void cpu_relax(void) { (void)0; }
-#endif
-
-#ifdef _MSC_VER
-static inline int64_t spin_atomic_exchange(int64_t *ptr, int64_t val)
-{
-
-    return (int64_t)InterlockedExchange64((volatile LONG64 *)ptr, (LONG64)val);
-}
-static inline void spin_atomic_store(int64_t *ptr, int64_t val)
-{
-
-    InterlockedExchange64((volatile LONG64 *)ptr, (LONG64)val);
-}
-#else
-static inline int64_t spin_atomic_exchange(int64_t *ptr, int64_t val)
-{
-    return __atomic_exchange_n((int64_t *)ptr, val, __ATOMIC_ACQ_REL);
-}
-static inline void spin_atomic_store(int64_t *ptr, int64_t val)
-{
-    __atomic_store_n((int64_t *)ptr, val, __ATOMIC_RELEASE);
-}
-#endif
-
-static inline void spin_lock(int64_t *lock)
-{
-    while (spin_atomic_exchange(lock, 1))
-    {
-        cpu_relax();
-    }
-}
-
-static inline void spin_unlock(int64_t *lock)
-{
-    spin_atomic_store(lock, 0);
-}
 
 #ifdef _MSC_VER
 #pragma pack(push, 1)
@@ -274,13 +226,13 @@ int64_t blocks_alloc(blocks_meta_t *meta, void *block_start)
         BLOCKMALLOC_LOG("[ERROR] meta or block_start is NULL");
         return -1;
     }
-    spin_lock(&meta->lock);
+    blockmalloc_spin_lock(&meta->lock);
     uint64_t block_identifier;
     if (meta->free_next_id == -1)
     {
         if (meta->malloc_blocks == meta->capacity)
         {
-            spin_unlock(&meta->lock);
+            blockmalloc_spin_unlock(&meta->lock);
             return -1;
         }
         block_identifier = meta->malloc_blocks++;
@@ -293,7 +245,7 @@ int64_t blocks_alloc(blocks_meta_t *meta, void *block_start)
     }
     setblock_t(meta, block_header(meta, block_start, block_identifier), 1, -1);
     meta->used_blocks++;
-    spin_unlock(&meta->lock);
+    blockmalloc_spin_unlock(&meta->lock);
     return block_identifier;
 }
 
@@ -304,11 +256,11 @@ void blocks_free(blocks_meta_t *meta, void *block_start, const uint64_t block_id
         BLOCKMALLOC_LOG("[ERROR] meta or block_start must not NULL");
         return;
     }
-    spin_lock(&meta->lock);
+    blockmalloc_spin_lock(&meta->lock);
     if (block_id >= meta->malloc_blocks)
     {
         BLOCKMALLOC_LOG("[ERROR] block id %" PRIu64 " out of range", block_id);
-        spin_unlock(&meta->lock);
+        blockmalloc_spin_unlock(&meta->lock);
         return;
     }
     uint8_t *header = block_header(meta, block_start, block_id);
@@ -318,7 +270,7 @@ void blocks_free(blocks_meta_t *meta, void *block_start, const uint64_t block_id
         meta->free_next_id = block_id;
         meta->used_blocks--;
     }
-    spin_unlock(&meta->lock);
+    blockmalloc_spin_unlock(&meta->lock);
 }
 
 #endif
