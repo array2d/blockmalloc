@@ -43,7 +43,15 @@ Three fields describe the state of a pool. `malloc_blocks` counts distinct block
 
 **Figure 2. The last block released is the first one reused.** Each row shows the state after one step. Each colored column tracks one physical block. [Figure source](doc/block-reuse.tex)
 
-[Releasing block 3](include/blockmalloc/blockmalloc.h#L300-L322) writes the previous head, 1, into block 3's header and makes 3 the new head. The [next allocation](include/blockmalloc/blockmalloc.h#L270-L298) reads that link and restores 1 as the head. Both operations leave the payload bytes alone.
+**[Release block 3](include/blockmalloc/blockmalloc.h#L300-L322).** Block 1 is already free. The allocator writes 1 into the header of block 3, makes 3 the new head and reduces the live count from three to two.
+
+![One call to blocks_free adds block 3 ahead of block 1. The blue arrow tracks the list head and the copper arrow tracks the link stored in header 3.](doc/gif/free.gif)
+
+**[Allocate one block](include/blockmalloc/blockmalloc.h#L270-L298).** The allocator reads the link from header 3, restores 1 as the head and returns index 3. Block 4 remains untouched.
+
+![One call to blocks_alloc reuses block 3, restoring three live blocks. The issued count stays at four.](doc/gif/malloc.gif)
+
+Both calls change metadata and the two-byte header at offset 6. The payload at offsets 320–383 stays unchanged. The rows in the animations align entries by index. Figure 1 shows their physical layout. [Animation source](doc/gif/generate.py)
 
 The metadata uses `-1` for an empty list. Inside each [packed header](include/blockmalloc/blockmalloc.h#L106-L142), `has_next_free` distinguishes the end of the list from a valid link to block 0. The allocator advances `malloc_blocks` only when the list is empty. Once every block has been issued and the list is empty, `blocks_alloc` returns `-1`.
 
@@ -138,6 +146,17 @@ Expected output is `capacity = 62, reused = 17`. The [capacity test](tutorial/02
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
+```
+
+</details>
+
+<details>
+<summary>Regenerate the two animations</summary>
+
+Run the generator from the repository root with Python 3.9 or later and Pillow. It uses Arial on macOS and DejaVu Sans on Linux.
+
+```sh
+python3 doc/gif/generate.py
 ```
 
 </details>
