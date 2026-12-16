@@ -1,22 +1,17 @@
 find_package(Threads REQUIRED)
 
-# -- 01: basic alloc/free with reuse --
 add_executable(01_basic_alloc_free 01_basic_alloc_free.c)
 target_link_libraries(01_basic_alloc_free PRIVATE blockmalloc)
 
-# -- 02: alloc until OOM --
 add_executable(02_alloc_max 02_alloc_max.c)
 target_link_libraries(02_alloc_max PRIVATE blockmalloc)
 
-# -- 03: multi-threaded concurrent alloc/free --
 add_executable(03_multithread 03_multithread.c)
 target_link_libraries(03_multithread PRIVATE blockmalloc Threads::Threads)
 
-# -- 04: multi-process concurrent alloc/free (shared memory) --
 add_executable(04_multiprocess 04_multiprocess.c)
-target_link_libraries(04_multiprocess PRIVATE blockmalloc)
+target_link_libraries(04_multiprocess PRIVATE blockmalloc Threads::Threads)
 
-# -- 05: multi-process, each process multi-threaded --
 add_executable(05_multiprocess_multithread 05_multiprocess_multithread.c)
 target_link_libraries(05_multiprocess_multithread PRIVATE blockmalloc Threads::Threads)
 

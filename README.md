@@ -33,7 +33,7 @@ The arrays never overlap. Their combined length $C(P+H)$ cannot exceed $T$, and 
 
 Block 17 has its header at $17 \times 2 = 34$ and its payload at $128 + 17 \times 64 = 1216$. The final payload ends exactly at the pool boundary. A 64-byte-aligned pool end and a 64-byte payload size align every payload to a 64-byte boundary.
 
-Use [`block_payload_offset`](include/blockmalloc/blockmalloc.h#L39-L42) with a valid index. The [inverse functions](include/blockmalloc/blockmalloc.h#L257-L268) `blockid_byblockoffset` and `blockid_bydataoffset` accept only exact starts in the corresponding array. They return `-1` for other offsets, including the gap. They do not test whether a block is live.
+Use [`block_payload_offset`](include/blockmalloc/blockmalloc.h#L39-L42) with a valid index. The [inverse functions](include/blockmalloc/blockmalloc.h#L209-L220) `blockid_byblockoffset` and `blockid_bydataoffset` accept only exact starts in the corresponding array. They return `-1` for other offsets, including the gap. They do not test whether a block is live.
 
 ## 3. Allocation and release
 
@@ -43,17 +43,17 @@ Three fields describe the state of a pool. `malloc_blocks` counts distinct block
 
 **Figure 2. The last block released is the first one reused.** Each row shows the state after one step. Each colored column tracks one physical block. [Figure source](doc/block-reuse.tex)
 
-**[Release block 3](include/blockmalloc/blockmalloc.h#L300-L322).** Block 1 is already free. The allocator writes 1 into the header of block 3, makes 3 the new head and reduces the live count from three to two.
+**[Release block 3](include/blockmalloc/blockmalloc.h#L252-L274).** Block 1 is already free. The allocator writes 1 into the header of block 3, makes 3 the new head and reduces the live count from three to two.
 
 ![One call to blocks_free adds block 3 ahead of block 1. The blue arrow tracks the list head and the copper arrow tracks the link stored in header 3.](doc/gif/free.gif)
 
-**[Allocate one block](include/blockmalloc/blockmalloc.h#L270-L298).** The allocator reads the link from header 3, restores 1 as the head and returns index 3. Block 4 remains untouched.
+**[Allocate one block](include/blockmalloc/blockmalloc.h#L222-L250).** The allocator reads the link from header 3, restores 1 as the head and returns index 3. Block 4 remains untouched.
 
 ![One call to blocks_alloc reuses block 3, restoring three live blocks. The issued count stays at four.](doc/gif/malloc.gif)
 
 Both calls change metadata and the two-byte header at offset 6. The payload at offsets 320–383 stays unchanged. The rows in the animations align entries by index. Figure 1 shows their physical layout. [Animation source](doc/gif/generate.py)
 
-The metadata uses `-1` for an empty list. Inside each [packed header](include/blockmalloc/blockmalloc.h#L106-L142), `has_next_free` distinguishes the end of the list from a valid link to block 0. The allocator advances `malloc_blocks` only when the list is empty. Once every block has been issued and the list is empty, `blocks_alloc` returns `-1`.
+The metadata uses `-1` for an empty list. Inside each [packed header](include/blockmalloc/blockmalloc.h#L58-L94), `has_next_free` distinguishes the end of the list from a valid link to block 0. The allocator advances `malloc_blocks` only when the list is empty. Once every block has been issued and the list is empty, `blocks_alloc` returns `-1`.
 
 At the end of each operation, the counters and the length of the free list satisfy two identities.
 
@@ -66,7 +66,7 @@ $$
 
 ## 4. Capacity at header-width transitions
 
-To choose $H$, [initialization](include/blockmalloc/blockmalloc.h#L228-L244) first estimates the block count using the smallest header, $N=\lfloor T/(P+2)\rfloor$. It selects one header width for the entire pool. The actual capacity is $C=\lfloor T/(P+H)\rfloor$.
+To choose $H$, [initialization](include/blockmalloc/blockmalloc.h#L180-L196) first estimates the block count using the smallest header, $N=\lfloor T/(P+2)\rfloor$. It selects one header width for the entire pool. The actual capacity is $C=\lfloor T/(P+H)\rfloor$.
 
 | Provisional count $N$ | Header $H$ | Bits for the next free index |
 |---:|---:|---:|
@@ -96,9 +96,17 @@ We compared the split implementation with the preceding main branch and the publ
 
 **Upgrading from 0.1.x to 0.2.0.** Rebuild callers and recreate pools from their logical data. The metadata record and in-pool format both changed. Replace interleaved address calculations with `block_payload_offset`. Pool size, payload size, header width and capacity are fixed at initialization. To resize, create a new pool and migrate live objects.
 
-- **Synchronization.** A single [spin lock](include/blockmalloc/blockmalloc.h#L93-L104) serializes allocation and release. Work inside the lock is constant in the number of blocks. Waiting time depends on contention. Callers synchronize access to payloads.
+- **Synchronization.** A single [spin lock](include/blockmalloc/lock.h#L21-L38) serializes allocation and release. Work inside the lock is constant in the number of blocks. Waiting time depends on contention. Callers synchronize access to payloads.
 - **Shared memory.** Processes must share both the metadata and the byte pool. Each process computes addresses relative to its own mapping, as in the [multiprocess example](tutorial/04_multiprocess.c). A process that exits while holding the lock can leave the pool locked.
 - **Object lifetime.** A released index can immediately refer to another allocation. Payload bytes are neither cleared nor automatically aligned for arbitrary C types. Use byte operations or copy into an aligned object.
+
+### Shared lock operations
+
+Version 0.2.1 keeps the pool layout and shared library interface unchanged. Keep [blockmalloc.h](include/blockmalloc/blockmalloc.h) and [lock.h](include/blockmalloc/lock.h) together. The allocator uses the spin lock internally. Code that only needs synchronization can include `<blockmalloc/lock.h>` on its own. All lock operations are inline and require no allocator library.
+
+- **Bitmap lock.** Reserve bit zero of a shared, lock-free atomic word of 16, 32 or 64 bits. `blockmalloc_bit_try_lock` reports success and returns the previous word through its output pointer. `blockmalloc_bit_lock` waits and returns the previous word. Supply an owner check and its context for every 4,096 unsuccessful attempts. `blockmalloc_bit_unlock` publishes the caller's updated word with bit zero cleared.
+- **Process-shared mutex.** Use C11 with `-pthread -D_POSIX_C_SOURCE=200809L`. Initialize a `blockmalloc_mutex` once in shared memory with `blockmalloc_mutex_initialize`. Pass the same shared, initially zero `_Atomic uint32_t` failure flag to `blockmalloc_mutex_lock` and `blockmalloc_mutex_try_lock` for all locks protecting one arena. A busy try returns false. Linux owner death marks the arena failed and aborts the caller. Unlock with `blockmalloc_mutex_unlock` and call `blockmalloc_mutex_destroy` after all users stop.
+- **Spin lock.** Initialize an aligned `int64_t` to zero and pair `blockmalloc_spin_lock` with `blockmalloc_spin_unlock`. This lock does not detect owner death.
 
 ## 7. Reproduce the example
 
