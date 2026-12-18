@@ -18,20 +18,26 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define BLOCKMALLOC_INTERNAL_LOCK 1
+#define BLOCKMALLOC_CALLER_LOCK 2
+
 typedef struct {
     uint64_t total_size;
     uint64_t block_size;
     uint64_t capacity;
     uint8_t  sizeof_block_head;
+    uint8_t  lock_mode;
     uint64_t malloc_blocks;
     uint64_t used_blocks;
     int64_t  free_next_id;
     int64_t  lock;
 } blocks_meta_t;
 
-int     blocks_init(blocks_meta_t *meta, uint64_t total_size, uint64_t block_size);
-int64_t blocks_alloc(blocks_meta_t *meta, void *block_start);
-void    blocks_free(blocks_meta_t *meta, void *block_start, uint64_t block_id);
+int     blocks_init(blocks_meta_t *metadata, uint64_t total_size, uint64_t block_size);
+int     blocks_init_with_lock(blocks_meta_t *metadata, uint64_t total_size, uint64_t block_size,
+                              unsigned int lock_mode);
+int64_t blocks_alloc(blocks_meta_t *metadata, void *block_start);
+void    blocks_free(blocks_meta_t *metadata, void *block_start, uint64_t block_identifier);
 
 int64_t blockid_byblockoffset(const blocks_meta_t *meta, uint64_t block_offset);
 int64_t blockid_bydataoffset(const blocks_meta_t *meta, uint64_t data_offset);
@@ -177,9 +183,11 @@ static inline block64_t getblock_t(const blocks_meta_t *meta, void *block_ptr)
     }
 }
 
-int blocks_init(blocks_meta_t *metadata, uint64_t total_size, uint64_t block_size)
+int blocks_init_with_lock(blocks_meta_t *metadata, uint64_t total_size, uint64_t block_size,
+                          unsigned int lock_mode)
 {
-    if (metadata == NULL || block_size == 0 || block_size > UINT64_MAX - 8 || total_size > SIZE_MAX)
+    if (metadata == NULL || block_size == 0 || block_size > UINT64_MAX - 8 || total_size > SIZE_MAX ||
+        (lock_mode != BLOCKMALLOC_INTERNAL_LOCK && lock_mode != BLOCKMALLOC_CALLER_LOCK))
         return -1;
 
     const uint64_t provisional_capacity = total_size / (block_size + 2);
@@ -190,9 +198,15 @@ int blocks_init(blocks_meta_t *metadata, uint64_t total_size, uint64_t block_siz
         .block_size = block_size,
         .capacity = total_size / (block_size + header_width),
         .sizeof_block_head = header_width,
+        .lock_mode = (uint8_t)lock_mode,
         .free_next_id = -1,
     };
     return 0;
+}
+
+int blocks_init(blocks_meta_t *metadata, uint64_t total_size, uint64_t block_size)
+{
+    return blocks_init_with_lock(metadata, total_size, block_size, BLOCKMALLOC_INTERNAL_LOCK);
 }
 
 static inline uint8_t *block_header(const blocks_meta_t *metadata, void *pool, uint64_t block_identifier)
@@ -219,58 +233,72 @@ int64_t blockid_bydataoffset(const blocks_meta_t *metadata, uint64_t data_offset
     return block_index_at_offset(data_offset - first_payload, metadata->block_size, metadata->capacity);
 }
 
-int64_t blocks_alloc(blocks_meta_t *meta, void *block_start)
+static inline int64_t blockmalloc_allocate_block(blocks_meta_t *metadata, void *block_start)
 {
-    if (meta == NULL || block_start == NULL)
-    {
-        BLOCKMALLOC_LOG("[ERROR] meta or block_start is NULL");
-        return -1;
-    }
-    blockmalloc_spin_lock(&meta->lock);
     uint64_t block_identifier;
-    if (meta->free_next_id == -1)
+    if (metadata->free_next_id == -1)
     {
-        if (meta->malloc_blocks == meta->capacity)
-        {
-            blockmalloc_spin_unlock(&meta->lock);
+        if (metadata->malloc_blocks == metadata->capacity)
             return -1;
-        }
-        block_identifier = meta->malloc_blocks++;
+        block_identifier = metadata->malloc_blocks++;
     }
     else
     {
-        block_identifier = meta->free_next_id;
-        block64_t free_block = getblock_t(meta, block_header(meta, block_start, block_identifier));
-        meta->free_next_id = free_block.has_next_free ? (int64_t)free_block.next_free_id : -1;
+        block_identifier = metadata->free_next_id;
+        block64_t free_block = getblock_t(metadata, block_header(metadata, block_start, block_identifier));
+        metadata->free_next_id = free_block.has_next_free ? (int64_t)free_block.next_free_id : -1;
     }
-    setblock_t(meta, block_header(meta, block_start, block_identifier), 1, -1);
-    meta->used_blocks++;
-    blockmalloc_spin_unlock(&meta->lock);
+    setblock_t(metadata, block_header(metadata, block_start, block_identifier), 1, -1);
+    metadata->used_blocks++;
     return block_identifier;
 }
 
-void blocks_free(blocks_meta_t *meta, void *block_start, const uint64_t block_id)
+int64_t blocks_alloc(blocks_meta_t *metadata, void *block_start)
 {
-    if (meta == NULL || block_start == NULL)
+    if (metadata == NULL || block_start == NULL)
     {
-        BLOCKMALLOC_LOG("[ERROR] meta or block_start must not NULL");
+        BLOCKMALLOC_LOG("[ERROR] metadata or block_start is NULL");
+        return -1;
+    }
+    if (metadata->lock_mode == BLOCKMALLOC_CALLER_LOCK)
+        return blockmalloc_allocate_block(metadata, block_start);
+    blockmalloc_spin_lock(&metadata->lock);
+    int64_t block_identifier = blockmalloc_allocate_block(metadata, block_start);
+    blockmalloc_spin_unlock(&metadata->lock);
+    return block_identifier;
+}
+
+static inline void blockmalloc_release_block(blocks_meta_t *metadata, void *block_start, uint64_t block_identifier)
+{
+    if (block_identifier >= metadata->malloc_blocks)
+    {
+        BLOCKMALLOC_LOG("[ERROR] block id %" PRIu64 " out of range", block_identifier);
         return;
     }
-    blockmalloc_spin_lock(&meta->lock);
-    if (block_id >= meta->malloc_blocks)
+    uint8_t *header = block_header(metadata, block_start, block_identifier);
+    if (getblock_t(metadata, header).used)
     {
-        BLOCKMALLOC_LOG("[ERROR] block id %" PRIu64 " out of range", block_id);
-        blockmalloc_spin_unlock(&meta->lock);
+        setblock_t(metadata, header, 0, metadata->free_next_id);
+        metadata->free_next_id = block_identifier;
+        metadata->used_blocks--;
+    }
+}
+
+void blocks_free(blocks_meta_t *metadata, void *block_start, uint64_t block_identifier)
+{
+    if (metadata == NULL || block_start == NULL)
+    {
+        BLOCKMALLOC_LOG("[ERROR] metadata or block_start is NULL");
         return;
     }
-    uint8_t *header = block_header(meta, block_start, block_id);
-    if (getblock_t(meta, header).used)
+    if (metadata->lock_mode == BLOCKMALLOC_CALLER_LOCK)
     {
-        setblock_t(meta, header, 0, meta->free_next_id);
-        meta->free_next_id = block_id;
-        meta->used_blocks--;
+        blockmalloc_release_block(metadata, block_start, block_identifier);
+        return;
     }
-    blockmalloc_spin_unlock(&meta->lock);
+    blockmalloc_spin_lock(&metadata->lock);
+    blockmalloc_release_block(metadata, block_start, block_identifier);
+    blockmalloc_spin_unlock(&metadata->lock);
 }
 
 #endif

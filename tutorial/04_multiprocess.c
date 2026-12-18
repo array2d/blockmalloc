@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
@@ -19,18 +18,16 @@ typedef struct {
     _Atomic uint16_t first;
     _Atomic uint32_t second;
     _Atomic uint64_t third;
-} shared_locks;
+    blocks_meta_t metadata;
+    uint8_t storage[POOL_SIZE];
+} shared_pool;
 
 static void unexpected_wait(void *state) {
     (void)state;
     abort();
 }
 
-static void check_shared_locks(void) {
-    shared_locks *locks = mmap(NULL, sizeof(*locks), PROT_READ | PROT_WRITE,
-                               MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (locks == MAP_FAILED || blockmalloc_mutex_initialize(&locks->mutex)) abort();
-    atomic_init(&locks->failed, 0);
+static void check_shared_locks(shared_pool *locks) {
     atomic_init(&locks->first, UINT16_C(0x8002));
     atomic_init(&locks->second, UINT32_C(0x80000002));
     atomic_init(&locks->third, UINT64_C(0x8000000000000002));
@@ -57,41 +54,31 @@ static void check_shared_locks(void) {
         locks->third != UINT64_C(0x8000000000000006) ||
         !blockmalloc_mutex_try_lock(&locks->mutex, &locks->failed)) abort();
     blockmalloc_mutex_unlock(&locks->mutex);
-    blockmalloc_mutex_destroy(&locks->mutex);
-    munmap(locks, sizeof(*locks));
 }
 
 int main() {
-    check_shared_locks();
-    blocks_meta_t *meta = mmap(NULL, sizeof(blocks_meta_t),
+    shared_pool *pool = mmap(NULL, sizeof(*pool),
         PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    uint8_t *pool = mmap(NULL, POOL_SIZE,
-        PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-
-    if (meta == MAP_FAILED || pool == MAP_FAILED) {
-        perror("mmap");
-        return 1;
-    }
-    memset(pool, 0, POOL_SIZE);
-    blocks_init(meta, POOL_SIZE, BLOCK_SIZE);
+    if (pool == MAP_FAILED || blockmalloc_mutex_initialize(&pool->mutex)) abort();
+    atomic_init(&pool->failed, 0);
+    check_shared_locks(pool);
+    blocks_meta_t *metadata = &pool->metadata;
+    if (blocks_init_with_lock(metadata, POOL_SIZE, BLOCK_SIZE, BLOCKMALLOC_CALLER_LOCK)) abort();
 
     for (int p = 0; p < NUM_PROCESSES; p++) {
         pid_t pid = fork();
         if (pid == 0) {
-            int64_t *ids = malloc(BLOCKS_PER_PROCESS * sizeof(int64_t));
-
-            for (int i = 0; i < BLOCKS_PER_PROCESS; i++) {
-                ids[i] = blocks_alloc(meta, pool);
-                if (ids[i] < 0) {
-                    printf("[ERROR] process %d alloc failed at i=%d\n", getpid(), i);
-                    free(ids);
-                    _exit(1);
-                }
-            }
-            for (int i = 0; i < BLOCKS_PER_PROCESS; i++) {
-                blocks_free(meta, pool, ids[i]);
-            }
-            free(ids);
+            int64_t indices[BLOCKS_PER_PROCESS];
+            blockmalloc_mutex_lock(&pool->mutex, &pool->failed);
+            for (int position = 0; position < BLOCKS_PER_PROCESS; ++position)
+                indices[position] = blocks_alloc(metadata, pool->storage);
+            blockmalloc_mutex_unlock(&pool->mutex);
+            for (int position = 0; position < BLOCKS_PER_PROCESS; ++position)
+                if (indices[position] < 0) _exit(1);
+            blockmalloc_mutex_lock(&pool->mutex, &pool->failed);
+            for (int position = 0; position < BLOCKS_PER_PROCESS; ++position)
+                blocks_free(metadata, pool->storage, indices[position]);
+            blockmalloc_mutex_unlock(&pool->mutex);
             _exit(0);
         } else if (pid < 0) {
             perror("fork");
@@ -106,10 +93,10 @@ int main() {
     }
 
     printf("multiprocess: used=%zu malloc=%zu\n",
-           (size_t)meta->used_blocks, (size_t)meta->malloc_blocks);
+           (size_t)metadata->used_blocks, (size_t)metadata->malloc_blocks);
 
-    ok = ok && (meta->used_blocks == 0);
-    munmap(meta, sizeof(blocks_meta_t));
-    munmap(pool, POOL_SIZE);
+    ok = ok && (metadata->used_blocks == 0);
+    blockmalloc_mutex_destroy(&pool->mutex);
+    munmap(pool, sizeof(*pool));
     return ok ? 0 : 1;
 }
