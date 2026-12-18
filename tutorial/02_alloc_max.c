@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "blockmalloc/blockmalloc.h"
+#include "blockmalloc/lock.h"
 
 static void expect_value(const char *operation, int64_t actual, int64_t expected)
 {
@@ -13,6 +14,28 @@ static void expect_value(const char *operation, int64_t actual, int64_t expected
     fprintf(stderr, "%s: expected %" PRId64 ", got %" PRId64 "\n",
             operation, expected, actual);
     exit(EXIT_FAILURE);
+}
+
+static void check_pool_lock_modes(void)
+{
+    blocks_meta_t internal, caller;
+    uint8_t internal_pool[66], caller_pool[66];
+    expect_value("reject combined lock modes", blocks_init_with_lock(&caller, sizeof caller_pool, 64,
+                 BLOCKMALLOC_INTERNAL_LOCK | BLOCKMALLOC_CALLER_LOCK), -1);
+    expect_value("internal lock", blocks_init_with_lock(&internal, sizeof internal_pool, 64,
+                 BLOCKMALLOC_INTERNAL_LOCK), 0);
+    expect_value("caller lock", blocks_init_with_lock(&caller, sizeof caller_pool, 64,
+                 BLOCKMALLOC_CALLER_LOCK), 0);
+    blockmalloc_spin_lock(&caller.lock);
+    expect_value("allocate under caller lock", blocks_alloc(&caller, caller_pool), 0);
+    expect_value("allocate under internal lock", blocks_alloc(&internal, internal_pool), 0);
+    expect_value("caller pool full", blocks_alloc(&caller, caller_pool), -1);
+    blocks_free(&caller, caller_pool, 0);
+    blocks_free(&internal, internal_pool, 0);
+    expect_value("caller pool reuse", blocks_alloc(&caller, caller_pool), 0);
+    expect_value("caller lock still held", caller.lock, 1);
+    blockmalloc_spin_unlock(&caller.lock);
+    expect_value("internal lock released", internal.lock, 0);
 }
 
 static void check_layout(uint64_t size, uint64_t payload_size, uint64_t header_width)
@@ -61,6 +84,7 @@ static void check_layout(uint64_t size, uint64_t payload_size, uint64_t header_w
 
 int main(void)
 {
+    check_pool_lock_modes();
     const uint64_t payload_size = 64;
     const uint64_t pool_size = 4096;
     const int64_t expected_capacity = 62;
@@ -78,6 +102,7 @@ int main(void)
     check_layout(1024 * 1024, 7, 4);
 
     expect_value("initialize pool", blocks_init(&metadata, pool_size, payload_size), 0);
+    expect_value("default lock mode", metadata.lock_mode, BLOCKMALLOC_INTERNAL_LOCK);
     expect_value("small pool header width", metadata.sizeof_block_head, 2);
     for (int64_t block_identifier = 0; block_identifier < expected_capacity; ++block_identifier)
         expect_value("allocate block", blocks_alloc(&metadata, pool), block_identifier);

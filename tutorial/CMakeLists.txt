@@ -17,6 +17,7 @@ target_link_libraries(05_multiprocess_multithread PRIVATE blockmalloc Threads::T
 
 add_test(NAME 01_basic_alloc_free COMMAND 01_basic_alloc_free)
 add_test(NAME 02_alloc_max COMMAND 02_alloc_max)
+set_tests_properties(02_alloc_max PROPERTIES TIMEOUT 30)
 add_test(NAME 03_multithread COMMAND 03_multithread)
 add_test(NAME 04_multiprocess COMMAND 04_multiprocess)
 add_test(NAME 05_multiprocess_multithread COMMAND 05_multiprocess_multithread)
